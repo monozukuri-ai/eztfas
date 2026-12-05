@@ -1,0 +1,24 @@
+/samples/vendor/
+/.internal/
+/.agents/
+/.aws/
+/.codex/
+__pycache__/
+/target/
+/dist/
+/.venv/
+.pytest_cache/
+.ruff_cache/
+*.so
+*.pyd
+
+# The public tests use two small, synthetic drawings.
+*.[tT][fF][sS]
+*.[tT][fF][xX]
+*.[tT][fF][tT]
+*.[dD][xX][fF]
+*.[cC][eE][qQ]
+*.[iI][fF][cC]
+*.[zZ][iI][pP]
+!/crates/eztfas-core/tests/fixtures/direct-2d.tfs
+!/crates/eztfas-core/tests/fixtures/structural.tfs

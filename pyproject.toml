@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.13,<2"]
+build-backend = "maturin"
+
+[project]
+name = "eztfas"
+dynamic = ["version"]
+description = "Read sheets, 2D entities, pipe and duct ports, and raw records from CADWe'll Tfas drawings"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
+
+[project.urls]
+Repository = "https://github.com/monozukuri-ai/eztfas"
+Issues = "https://github.com/monozukuri-ai/eztfas/issues"
+
+[tool.maturin]
+manifest-path = "crates/eztfas-python/Cargo.toml"
+module-name = "eztfas._core"
+python-source = "src"
+include = [{ path = "tests/python/*.py", format = "sdist" }]
+exclude = [".internal/**", ".agents/**", ".aws/**", ".codex/**", "**/__pycache__/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+
+[tool.maturin.sbom]
+# The generated dependency inventory embeds the local workspace path.
+rust = false

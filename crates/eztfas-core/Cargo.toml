@@ -1,0 +1,19 @@
+[package]
+name = "eztfas-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "../../README.md"
+description = "Read sheets, 2D entities, pipe and duct ports, and raw records from CADWe'll Tfas drawings"
+include = [
+    "/src/**", "/tests/*.rs",
+    "/tests/fixtures/direct-2d.tfs", "/tests/fixtures/structural.tfs",
+    "/LICENSE", "/THIRD_PARTY_NOTICES.txt",
+]
+
+[dependencies]
+encoding_rs = "=0.8.35"
+flate2 = "1"
+crc32fast = "1"

@@ -1,0 +1,245 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MATURIN_VERSION: "1.16.0"
+  RUSTUP_TOOLCHAIN: "1.93.0"
+  PYTHONUTF8: "1"
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Match the tag to the workspace version
+        id: version
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected tag v$version, got $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test Rust and package the core crate
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --locked -p eztfas-core
+          cargo package --locked -p eztfas-core
+          mkdir dist
+          cp target/package/*.crate dist/
+      - name: Build, install and test the source distribution
+        run: |
+          python -m pip install "maturin==$MATURIN_VERSION" pytest
+          maturin sdist --out dist
+          mkdir "$RUNNER_TEMP/sdist"
+          tar -xzf dist/*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/sdist"
+          cd "$RUNNER_TEMP/sdist"
+          python -m pip install --no-build-isolation --no-deps .
+          python -m pytest -q tests/python
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dist-source
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  wheels:
+    name: Wheel on ${{ matrix.os }}
+    needs: source
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, python: "3.10" }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, python: "3.14" }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, python: "3.10" }
+          - { os: macos-15, target: aarch64-apple-darwin, python: "3.10" }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, python: "3.10" }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, python: "3.12" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve license file bytes on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x64' }}
+      - name: Build manylinux wheel
+        if: runner.os == 'Linux'
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          target: ${{ matrix.target }}
+          rust-toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          maturin-version: v${{ env.MATURIN_VERSION }}
+          manylinux: "2_28"
+          before-script-linux: export RUSTFLAGS="--remap-path-prefix=$HOME=/build-cache --remap-path-prefix=$PWD=/src"
+          args: --release --locked --strip --out dist
+      - name: Build native wheel
+        if: runner.os != 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          export RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN-$TARGET"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          python -m pip install "maturin==$MATURIN_VERSION"
+          export CARGO_ENCODED_RUSTFLAGS
+          CARGO_ENCODED_RUSTFLAGS=$(python -c 'from pathlib import Path; print(f"--remap-path-prefix={Path.home()}=/build-cache\x1f--remap-path-prefix={Path.cwd()}=/src", end="")')
+          maturin build --release --locked --strip --target "$TARGET" --interpreter python --out dist
+      - name: Test the installed wheel
+        run: |
+          python -m pip install pytest dist/*.whl
+          python -m pip check
+          python -m pytest -q tests/python
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+          overwrite: true
+
+  bundle:
+    needs: [source, wheels]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Verify archive contents, license, platforms and metadata
+        run: |
+          python -m pip install "twine==7.0.0" packaging
+          python .github/scripts/check_dist.py dist
+          python -m twine check --strict dist/*.whl dist/*.tar.gz
+          (cd dist && sha256sum *.whl *.tar.gz *.crate > SHA256SUMS)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-bundle
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  pypi:
+    needs: bundle
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'monozukuri-ai/eztfas'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-bundle
+          path: dist
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.10"
+          enable-cache: false
+      - working-directory: dist
+        run: |
+          sha256sum --check SHA256SUMS
+          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ *.whl *.tar.gz
+
+  crates:
+    needs: [source, bundle]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'monozukuri-ai/eztfas'
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-bundle
+          path: dist
+      - name: Compare the crate with the verified release bundle and registry
+        id: registry
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo package --locked -p eztfas-core
+          file="eztfas-core-$VERSION.crate"
+          cmp "target/package/$file" "dist/$file"
+          index="$RUNNER_TEMP/crate-index"
+          status=$(curl -sS --retry 3 -o "$index" -w '%{http_code}' https://index.crates.io/ez/tf/eztfas-core)
+          case "$status" in
+            200) digest=$(jq -rs --arg v "$VERSION" 'map(select(.vers == $v))[0].cksum // empty' "$index") ;;
+            404) digest="" ;;
+            *) echo "Unexpected crates.io index status $status" >&2; exit 1 ;;
+          esac
+          if [[ -n "$digest" ]]; then
+            echo "$digest  dist/$file" | sha256sum --check
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.registry.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --registry crates-io -p eztfas-core
+
+  github-release:
+    needs: [pypi, crates]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-bundle
+          path: dist
+      - name: Attach verified files and publish the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json"; then
+            args=(--draft --verify-tag --generate-notes)
+            if [[ "$tag" == *-* ]]; then args+=(--prerelease --latest=false); fi
+            gh release create "$tag" "${args[@]}"
+          elif jq -e '.isDraft == false' "$RUNNER_TEMP/release.json" >/dev/null; then
+            gh release download "$tag" --dir "$RUNNER_TEMP/published"
+            (cd "$RUNNER_TEMP/published" && sha256sum --check "$GITHUB_WORKSPACE/dist/SHA256SUMS")
+            cmp SHA256SUMS "$RUNNER_TEMP/published/SHA256SUMS"
+            exit 0
+          fi
+          gh release upload "$tag" ./* --clobber
+          gh release edit "$tag" --draft=false
