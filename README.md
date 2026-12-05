@@ -12,10 +12,10 @@ Both run without a Tfas installation.
 
 ## Python
 
-Build from a source checkout with Python 3.10 or later and a Rust toolchain.
+Install the Python package from PyPI with Python 3.10 or later.
 
 ```sh
-python -m pip install .
+python -m pip install eztfas
 ```
 
 ```python
@@ -106,8 +106,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Running the tests
 
-From a checkout, install the Python package and pytest, then run the Rust and
-Python suites. Both use synthetic fixtures included in the repository.
+To test a source checkout, install a Rust toolchain and run these commands from
+the repository root. Both suites use synthetic fixtures included in the repository.
 
 ```sh
 python -m pip install . pytest
