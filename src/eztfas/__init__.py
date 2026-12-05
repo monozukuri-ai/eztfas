@@ -5,41 +5,55 @@ from os import PathLike, fsdecode
 
 from . import _core
 from ._core import (
+    Arc,
+    Circle,
     Diagnostic,
     Document,
+    Ellipse,
     Equipment,
     InvalidTfasError,
     Line,
     ParseLimits,
+    Point,
+    Polyline,
     Port,
     RawScan,
     Record,
     Section,
+    Shape,
     Sheet,
     Text,
     TfasError,
     TfasLimitError,
     UnsupportedTfasError,
+    Viewport,
 )
 
 __version__ = version("eztfas")
 
 __all__ = [
+    "Arc",
+    "Circle",
     "Diagnostic",
     "Document",
+    "Ellipse",
     "Equipment",
     "InvalidTfasError",
     "Line",
     "ParseLimits",
+    "Point",
+    "Polyline",
     "Port",
     "RawScan",
     "Record",
     "Section",
+    "Shape",
     "Sheet",
     "Text",
     "TfasError",
     "TfasLimitError",
     "UnsupportedTfasError",
+    "Viewport",
     "read",
     "readfile",
     "scan",
@@ -58,7 +72,7 @@ def scan(
 def read(
     source: str | PathLike | bytes, *, limits: ParseLimits | None = None
 ) -> Document:
-    """Read direct lines, text and supported equipment and settings from Tfas sheets."""
+    """Read the sheets of a Tfas drawing: shapes, supported equipment and settings."""
     if isinstance(source, bytes):
         return _core.read_bytes(source, limits)
     return readfile(source, limits=limits)

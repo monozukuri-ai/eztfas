@@ -1,6 +1,7 @@
-//! Sheets, direct drawing primitives and equipment in section 5 streams.
-use crate::equipment::{self, Builder, Equipment};
-use crate::{scan, Error, ParseLimits, RawScan, RecordView};
+//! Sheets, drawing primitives and equipment in section 5 streams.
+use crate::equipment::{self, Builder, Equipment, Point3};
+use crate::shape::{self, Decoded, Geometry, Rgb, Shape};
+use crate::{scan, Error, ParseLimits, RawScan};
 use encoding_rs::SHIFT_JIS;
 use std::collections::HashSet;
 
@@ -30,6 +31,39 @@ pub enum Entity {
     Text(Text),
 }
 
+/// Display state saved with a sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SheetState {
+    /// The sheet is shown. The current sheet is always shown.
+    pub displayed: bool,
+    /// Figures on the sheet can be edited. The current sheet is always editable.
+    pub editable: bool,
+    /// The sheet which was being drawn on when the file was saved.
+    pub current: bool,
+}
+
+/// Window of the model which a sheet of another layout shows on its page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Viewport {
+    /// Corner of the window in model coordinates.
+    pub origin: Point3,
+    /// Edge of the window along its width, from `origin`.
+    pub width: Point3,
+    /// Edge of the window along its height, from `origin`.
+    pub height: Point3,
+    /// Position of `origin` on the page.
+    pub placement: Point3,
+}
+
+/// Layout which a sheet belongs to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Layout {
+    /// The layout which holds the drawing itself.
+    Model,
+    /// A print layout, identified by its stored key.
+    Page { key: (u32, u32), viewport: Viewport },
+}
+
 #[derive(Debug)]
 pub struct Sheet {
     pub name: String,
@@ -38,9 +72,23 @@ pub struct Sheet {
     /// Denominator of an explicit 1:N sheet scale. Absent for drawing-scale sheets
     /// and settings whose encoding has not been identified.
     pub scale_denominator: Option<u32>,
+    /// Absent when the state record has another form.
+    pub state: Option<SheetState>,
+    /// Absent when the sheet metadata has another form.
+    pub layout: Option<Layout>,
     /// The sheet-name record.
     pub source: RecordRef,
+    /// Lines and single-line text which are sheet-level figures of their own.
     pub entities: Vec<Entity>,
+    /// Index into `shapes` for each of `entities`, in the same order.
+    pub direct: Vec<usize>,
+    /// Drawing primitives at every nesting level, in file order. Includes the
+    /// primitives whose outline is stored as not drawn; see `Shape::hidden`.
+    pub shapes: Vec<Shape>,
+    /// Shape records of a kind or layout which is not read.
+    pub unread_shapes: usize,
+    /// Vertex lists with heights, which belong to the 3D model and are not returned.
+    pub spatial_shapes: usize,
     /// Recognized direct pipe and duct parts in file order.
     pub equipment: Vec<Equipment>,
     /// Direct groups which did not yield a 2D LINE or TEXT (including equipment).
@@ -52,6 +100,10 @@ pub struct Document {
     pub raw: RawScan,
     /// Discipline selected in the file header and named in the section 2 table.
     pub saved_discipline: Option<String>,
+    /// Denominator of the drawing scale.
+    pub scale_denominator: Option<f64>,
+    /// Opposite corners of the paper in drawing coordinates.
+    pub paper: Option<(Point, Point)>,
     pub sheets: Vec<Sheet>,
     /// Section 5 streams which could not be interpreted as a complete sheet.
     pub unread_sheet_blocks: Vec<usize>,
@@ -75,6 +127,8 @@ impl Document {
         }
         Self {
             saved_discipline: saved_discipline(&raw),
+            scale_denominator: drawing_scale(&raw),
+            paper: paper(&raw),
             raw,
             sheets,
             unread_sheet_blocks,
@@ -99,18 +153,37 @@ pub(crate) fn japanese(bytes: &[u8]) -> Option<String> {
         .map(|s| s.into_owned())
 }
 
-fn saved_discipline(raw: &RawScan) -> Option<String> {
-    let slot = usize::from(raw.input[11].checked_sub(1)?);
-    let mut tables = raw.sections()[1]
+/// Body of the only plain section 2 record of one subtype.
+fn setting(raw: &RawScan, subtype: u16) -> Option<&[u8]> {
+    let mut records = raw.sections()[1]
         .record_indices
         .clone()
         .filter_map(|index| raw.record(index, None))
-        .filter(|record| record.subtype == 7);
-    let record = tables.next()?;
-    if tables.next().is_some() {
+        .filter(|record| record.subtype == subtype && record.inner_count.is_none());
+    let record = records.next()?;
+    if records.next().is_some() {
         return None;
     }
-    let body = record.bytes.get(8..)?;
+    record.bytes.get(8..)
+}
+
+fn drawing_scale(raw: &RawScan) -> Option<f64> {
+    let body = setting(raw, 1).filter(|body| body.len() == 32)?;
+    let (ratio, denominator) = (number(body, 16)?, number(body, 24)?);
+    // The ratio and its reciprocal are stored side by side.
+    (denominator > 0.0 && (ratio * denominator - 1.0).abs() < 1e-9).then_some(denominator)
+}
+
+fn paper(raw: &RawScan) -> Option<(Point, Point)> {
+    let body = setting(raw, 2).filter(|body| body.len() == 72)?;
+    let min = (number(body, 0)?, number(body, 8)?);
+    let max = (number(body, 16)?, number(body, 24)?);
+    (min.0 < max.0 && min.1 < max.1).then_some((min, max))
+}
+
+fn saved_discipline(raw: &RawScan) -> Option<String> {
+    let slot = usize::from(raw.input[11].checked_sub(1)?);
+    let body = setting(raw, 7)?;
     let len = u16::from_le_bytes(body.get(..2)?.try_into().ok()?) as usize;
     let names = body
         .get(2..2 + len)?
@@ -146,6 +219,66 @@ fn sheet_key(body: &[u8]) -> Option<(u32, u32)> {
     Some((u32_at(body, 3)?, u32_at(body, 8)?))
 }
 
+fn sheet_state(body: &[u8]) -> Option<SheetState> {
+    let [displayed @ 0..=1, 0, editable @ 0..=1, current @ 0..=1] = *body.get(8..12)? else {
+        return None;
+    };
+    let current = current == 1;
+    Some(SheetState {
+        displayed: displayed == 1 || current,
+        editable: editable == 1 || current,
+        current,
+    })
+}
+
+/// After the sheet's own key: a flag word, three keys and twelve numbers.
+fn sheet_layout(body: &[u8]) -> Option<Layout> {
+    if *body.get(13)? != 0x1e {
+        return None;
+    }
+    let in_page = u32_at(body, 14)? & 0x1_0000 != 0;
+    let key = |at: usize| {
+        let part = body.get(at..at + 12)?;
+        (part[0] == 5 && part[1] == 0x1e && part[6] == 0x1e && part[11] == 0x0a)
+            .then_some((u32_at(part, 2)?, u32_at(part, 7)?))
+    };
+    let layout = key(18)?;
+    key(30)?;
+    key(42)?;
+    let mut values = [0.0; 12];
+    for (i, value) in values.iter_mut().enumerate() {
+        let at = 54 + 9 * i;
+        if *body.get(at)? != 0x2d {
+            return None;
+        }
+        *value = number(body, at + 1)?;
+    }
+    // The model layout has the zero key.
+    if in_page == (layout == (0, 0)) {
+        return None;
+    }
+    if !in_page {
+        return Some(Layout::Model);
+    }
+    let vector = |i: usize| (values[i], values[i + 1], values[i + 2]);
+    Some(Layout::Page {
+        key: layout,
+        viewport: Viewport {
+            origin: vector(0),
+            width: vector(3),
+            height: vector(6),
+            placement: vector(9),
+        },
+    })
+}
+
+struct Group {
+    type_word: u32,
+    /// First entry of the sheet's shapes which can belong to the group.
+    first_shape: usize,
+    fill: Option<Rgb>,
+}
+
 fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
     let mut records = (0..count)
         .filter_map(|i| raw.record(outer, Some(i)))
@@ -156,7 +289,9 @@ fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
     }
     let mut name = None;
     let mut key = None;
+    let mut layout = None;
     let mut scale = None;
+    let mut state = None;
     let mut scale_record_seen = false;
     loop {
         let (i, r) = records.next()?;
@@ -169,13 +304,18 @@ fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
             0x1005 if name.is_none() => {
                 name = Some((i, sheet_name(body)?));
             }
-            0x1006 => key = sheet_key(body),
+            0x1006 => {
+                key = sheet_key(body);
+                layout = key.and_then(|_| sheet_layout(body));
+            }
             0x1004 => {
-                scale = if !scale_record_seen && body.len() == 160 && u32_at(body, 0) == Some(1) {
+                let known = !scale_record_seen && body.len() == 160;
+                scale = if known && u32_at(body, 0) == Some(1) {
                     u32_at(body, 4).filter(|d| (1..=1_000_000).contains(d))
                 } else {
                     None
                 };
+                state = known.then(|| sheet_state(body)).flatten();
                 scale_record_seen = true;
             }
             0x1007..=0x100d => (),
@@ -187,8 +327,14 @@ fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
         name,
         native_key: key,
         scale_denominator: scale,
+        state,
+        layout,
         source: (outer, i),
         entities: Vec::new(),
+        direct: Vec::new(),
+        shapes: Vec::new(),
+        unread_shapes: 0,
+        spatial_shapes: 0,
         equipment: Vec::new(),
         skipped_objects: 0,
     };
@@ -197,6 +343,9 @@ fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
     let mut entity = None;
     let mut builder: Option<(Builder, u32, RecordRef)> = None;
     let mut figure_id = None;
+    // Number and type word of the open sheet-level figure.
+    let mut figure = (0, 0);
+    let mut groups: Vec<Group> = Vec::new();
     let mut link_tables = Vec::new();
     let mut ids = HashSet::new();
     let mut duplicate_ids = HashSet::new();
@@ -221,26 +370,78 @@ fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
             2 => {
                 // Nested groups are display geometry of the surrounding object.
                 kind = None;
-                if depth == 0 && r.bytes.len() == 16 {
-                    let id = u32_at(r.bytes, 8)?;
-                    figure_id = Some(id);
-                    if !ids.insert(id) {
-                        duplicate_ids.insert(id);
-                    }
-                    let object_type = u32_at(r.bytes, 12)?;
-                    kind = Some(object_type as u16);
-                    if matches!(object_type, 0x500 | 0x600) {
-                        builder = Some((Builder::default(), id, (outer, i)));
+                let header = (r.bytes.len() == 16)
+                    .then(|| Some((u32_at(r.bytes, 8)?, u32_at(r.bytes, 12)?)))
+                    .flatten();
+                if depth == 0 {
+                    figure = header.unwrap_or_default();
+                    if let Some((id, object_type)) = header {
+                        figure_id = Some(id);
+                        if !ids.insert(id) {
+                            duplicate_ids.insert(id);
+                        }
+                        kind = Some(object_type as u16);
+                        if matches!(object_type, 0x500 | 0x600) {
+                            builder = Some((Builder::default(), id, (outer, i)));
+                        }
                     }
                 }
+                groups.push(Group {
+                    type_word: header.map_or(0, |(_, object_type)| object_type),
+                    first_shape: sheet.shapes.len(),
+                    fill: None,
+                });
                 entity = None;
                 depth += 1;
             }
-            3 if depth == 1 => {
-                entity = kind.take().and_then(|k| primitive(k, &r, (outer, i)));
+            3 if depth > 0 => {
+                let stored = match shape_data(&r.bytes[8..]).and_then(shape::decode) {
+                    Some((head, Decoded::Shape(geometry))) => {
+                        sheet.shapes.push(Shape {
+                            geometry,
+                            source: (outer, i),
+                            figure: figure.0,
+                            figure_type: figure.1,
+                            owner_type: groups.last()?.type_word,
+                            depth: depth as u32,
+                            flags: head.flags,
+                            attributes: head.attributes,
+                        });
+                        Some(head.kind)
+                    }
+                    Some((_, Decoded::Spatial)) => {
+                        sheet.spatial_shapes += 1;
+                        None
+                    }
+                    _ => {
+                        sheet.unread_shapes += 1;
+                        None
+                    }
+                };
+                if depth == 1 {
+                    entity = kind
+                        .take()
+                        .filter(|&k| stored == Some(k))
+                        .and_then(|_| direct(&sheet.shapes));
+                }
             }
             5 => {
                 depth = depth.checked_sub(1)?;
+                let group = groups.pop()?;
+                if let Some(rgb) = group.fill {
+                    // The fill belongs to the polygons directly in the group.
+                    for shape in &mut sheet.shapes[group.first_shape..] {
+                        if shape.depth as usize != depth + 1 {
+                            continue;
+                        }
+                        if let Geometry::Polyline {
+                            closed: true, fill, ..
+                        } = &mut shape.geometry
+                        {
+                            *fill = Some(rgb);
+                        }
+                    }
+                }
                 if depth == 0 {
                     figure_id = None;
                     if let Some(part) = builder
@@ -250,13 +451,20 @@ fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
                         sheet.equipment.push(part);
                     }
                     match entity.take() {
-                        Some(e) => sheet.entities.push(e),
+                        Some((e, index)) => {
+                            sheet.entities.push(e);
+                            sheet.direct.push(index);
+                        }
                         None => sheet.skipped_objects += 1,
                     }
                 }
             }
-            4 if depth > 0 => (), // Attribute record.
-            3 if depth > 1 => (),
+            4 if depth > 0 => {
+                let body = &r.bytes[8..];
+                if u32_at(body, 0) == Some(0x116) {
+                    groups.last_mut()?.fill = shape::solid_fill(&body[4..]);
+                }
+            }
             // Unrecognized object data makes this object opaque. Resume at its end.
             tag if depth > 0 && tag < 0x1000 => {
                 if depth == 1 {
@@ -283,34 +491,23 @@ pub(crate) fn shape_data(body: &[u8]) -> Option<&[u8]> {
     body.get(10..)?.get(..len as usize)
 }
 
-fn primitive(kind: u16, record: &RecordView<'_>, source: RecordRef) -> Option<Entity> {
-    let data = shape_data(&record.bytes[8..])?;
-    if data.get(..2)? != kind.to_le_bytes() {
-        return None;
-    }
-    let a = number(data, 16)?;
-    let b = number(data, 24)?;
-    let c = number(data, 32)?;
-    let (start, end) = match (kind, data.len()) {
-        (0x10, 48) => ((a, b), (c, number(data, 40)?)),
-        (0x18, 40) => ((b, a), (c, a)), // Horizontal, common Y first.
-        (0x20, 40) => ((a, b), (a, c)), // Vertical, common X first.
-        (0x70, _) => {
-            // After the fixed fields: NUL-terminated font, text, LF NUL, 16 style bytes.
-            let fields = data.get(79..data.len().checked_sub(16)?)?;
-            let (_, value) = fields.split_at_checked(fields.iter().position(|&b| b == 0)? + 1)?;
-            let value = value.strip_suffix(b"\n\0")?;
-            if value.iter().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
-                return None;
-            }
-            return Some(Entity::Text(Text {
-                text: japanese(value)?,
-                insert: (a, b),
-                rotation_degrees: c,
-                source,
-            }));
-        }
+/// The shape read last and its index, when it is a line or a single-line text.
+fn direct(shapes: &[Shape]) -> Option<(Entity, usize)> {
+    let shape = shapes.last()?;
+    let source = shape.source;
+    let entity = match &shape.geometry {
+        Geometry::Line { start, end } => Entity::Line(Line {
+            start: *start,
+            end: *end,
+            source,
+        }),
+        Geometry::Text(label) if !label.text.contains('\n') => Entity::Text(Text {
+            text: label.text.clone(),
+            insert: label.insert,
+            rotation_degrees: label.rotation_degrees,
+            source,
+        }),
         _ => return None,
     };
-    Some(Entity::Line(Line { start, end, source }))
+    Some((entity, shapes.len() - 1))
 }

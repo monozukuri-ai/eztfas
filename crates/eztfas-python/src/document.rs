@@ -1,21 +1,202 @@
 use crate::{scan_bytes, scan_file, ParseLimits, RawScan};
-use eztfas_core::{Connection, Entity, Point, Point3, PortSize, RecordRef};
+use eztfas_core::{Connection, Geometry, Layout, Point, Point3, PortSize, RecordRef, Rgb};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use std::path::PathBuf;
 
-#[pyclass(module = "eztfas._core", frozen, get_all)]
+/// Fields shared by every drawing primitive.
+#[pyclass(module = "eztfas._core", frozen, get_all, subclass)]
+pub(crate) struct Shape {
+    source: RecordRef,
+    figure: u32,
+    figure_type: u32,
+    owner_type: u32,
+    depth: u32,
+    flags: u16,
+    hidden: bool,
+    layer: (u8, u16),
+    color: u32,
+    line_type: u16,
+    line_width: u16,
+    attributes: (u32, u32, u32),
+}
+
+#[pyclass(module = "eztfas._core", frozen, get_all, extends = Shape)]
 pub(crate) struct Line {
     start: Point,
     end: Point,
-    source: RecordRef,
 }
 
-#[pyclass(module = "eztfas._core", frozen, get_all)]
+#[pyclass(module = "eztfas._core", frozen, get_all, extends = Shape)]
+pub(crate) struct Arc {
+    center: Point,
+    radius: f64,
+    start: Point,
+    end: Point,
+}
+
+#[pyclass(module = "eztfas._core", frozen, get_all, extends = Shape)]
+pub(crate) struct Circle {
+    center: Point,
+    radius: f64,
+}
+
+#[pyclass(module = "eztfas._core", frozen, get_all, extends = Shape)]
+pub(crate) struct Polyline {
+    points: Vec<Point>,
+    closed: bool,
+    fill: Option<Rgb>,
+}
+
+#[pyclass(module = "eztfas._core", frozen, get_all, extends = Shape)]
+pub(crate) struct Ellipse {
+    center: Point,
+    radii: (f64, f64),
+    rotation_degrees: f64,
+    start: Option<Point>,
+    end: Option<Point>,
+}
+
+#[pyclass(name = "Point", module = "eztfas._core", frozen, get_all, extends = Shape)]
+pub(crate) struct PointShape {
+    position: Point,
+}
+
+#[pyclass(module = "eztfas._core", frozen, get_all, extends = Shape)]
 pub(crate) struct Text {
     text: String,
     insert: Point,
     rotation_degrees: f64,
-    source: RecordRef,
+    height: f64,
+    width: f64,
+    paper_sized: bool,
+    anchor: u8,
+    font: Option<String>,
+}
+
+const KINDS: [&str; 7] = [
+    "POINT", "LINE", "ARC", "CIRCLE", "POLYLINE", "ELLIPSE", "TEXT",
+];
+
+fn kind(geometry: &Geometry) -> usize {
+    match geometry {
+        Geometry::Point(_) => 0,
+        Geometry::Line { .. } => 1,
+        Geometry::Arc { .. } => 2,
+        Geometry::Circle { .. } => 3,
+        Geometry::Polyline { .. } => 4,
+        Geometry::Ellipse(_) => 5,
+        Geometry::Text(_) => 6,
+    }
+}
+
+/// Which kinds a space-separated list names, limited to `allowed`.
+fn selection(types: &str, allowed: &[&str]) -> PyResult<[bool; 7]> {
+    let mut selected = [false; 7];
+    for token in types.split_whitespace() {
+        match KINDS
+            .iter()
+            .position(|&name| name == token && allowed.contains(&name))
+        {
+            Some(index) => selected[index] = true,
+            None => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown entity type: {token}"
+                )))
+            }
+        }
+    }
+    Ok(selected)
+}
+
+fn shape(py: Python<'_>, shape: &eztfas_core::Shape) -> PyResult<Py<PyAny>> {
+    let [layer, color, line] = shape.attributes;
+    let base = PyClassInitializer::from(Shape {
+        source: shape.source,
+        figure: shape.figure,
+        figure_type: shape.figure_type,
+        owner_type: shape.owner_type,
+        depth: shape.depth,
+        flags: shape.flags,
+        hidden: shape.hidden(),
+        layer: shape.layer(),
+        color: shape.color(),
+        line_type: shape.line_type(),
+        line_width: shape.line_width(),
+        attributes: (layer, color, line),
+    });
+    Ok(match &shape.geometry {
+        &Geometry::Point(position) => {
+            Py::new(py, base.add_subclass(PointShape { position }))?.into_any()
+        }
+        &Geometry::Line { start, end } => {
+            Py::new(py, base.add_subclass(Line { start, end }))?.into_any()
+        }
+        &Geometry::Arc {
+            center,
+            radius,
+            start,
+            end,
+        } => Py::new(
+            py,
+            base.add_subclass(Arc {
+                center,
+                radius,
+                start,
+                end,
+            }),
+        )?
+        .into_any(),
+        &Geometry::Circle { center, radius } => {
+            Py::new(py, base.add_subclass(Circle { center, radius }))?.into_any()
+        }
+        Geometry::Polyline {
+            points,
+            closed,
+            fill,
+        } => Py::new(
+            py,
+            base.add_subclass(Polyline {
+                points: points.clone(),
+                closed: *closed,
+                fill: *fill,
+            }),
+        )?
+        .into_any(),
+        Geometry::Ellipse(e) => Py::new(
+            py,
+            base.add_subclass(Ellipse {
+                center: e.center,
+                radii: e.radii,
+                rotation_degrees: e.rotation_degrees,
+                start: e.span.map(|(start, _)| start),
+                end: e.span.map(|(_, end)| end),
+            }),
+        )?
+        .into_any(),
+        Geometry::Text(t) => Py::new(
+            py,
+            base.add_subclass(Text {
+                text: t.text.clone(),
+                insert: t.insert,
+                rotation_degrees: t.rotation_degrees,
+                height: t.height,
+                width: t.width,
+                paper_sized: t.paper_sized,
+                anchor: t.anchor,
+                font: t.font.clone(),
+            }),
+        )?
+        .into_any(),
+    })
+}
+
+#[pyclass(module = "eztfas._core", frozen, get_all, skip_from_py_object)]
+#[derive(Clone)]
+pub(crate) struct Viewport {
+    origin: Point3,
+    width: Point3,
+    height: Point3,
+    placement: Point3,
 }
 
 #[pyclass(module = "eztfas._core", frozen, get_all, skip_from_py_object)]
@@ -84,12 +265,6 @@ impl From<&eztfas_core::Equipment> for Equipment {
     }
 }
 
-#[derive(IntoPyObject)]
-enum QueryResult {
-    Line(Line),
-    Text(Text),
-}
-
 #[pyclass(module = "eztfas._core", frozen)]
 pub(crate) struct Sheet(eztfas_core::Sheet);
 
@@ -112,46 +287,83 @@ impl Sheet {
         self.0.scale_denominator
     }
     #[getter]
+    fn displayed(&self) -> Option<bool> {
+        self.0.state.map(|state| state.displayed)
+    }
+    #[getter]
+    fn editable(&self) -> Option<bool> {
+        self.0.state.map(|state| state.editable)
+    }
+    #[getter]
+    fn current(&self) -> Option<bool> {
+        self.0.state.map(|state| state.current)
+    }
+    #[getter]
+    fn in_model(&self) -> Option<bool> {
+        self.0
+            .layout
+            .as_ref()
+            .map(|layout| matches!(layout, Layout::Model))
+    }
+    #[getter]
+    fn layout_key(&self) -> Option<(u32, u32)> {
+        match self.0.layout {
+            Some(Layout::Page { key, .. }) => Some(key),
+            _ => None,
+        }
+    }
+    #[getter]
+    fn viewport(&self) -> Option<Viewport> {
+        match &self.0.layout {
+            Some(Layout::Page { viewport: v, .. }) => Some(Viewport {
+                origin: v.origin,
+                width: v.width,
+                height: v.height,
+                placement: v.placement,
+            }),
+            _ => None,
+        }
+    }
+    #[getter]
     fn skipped_objects(&self) -> usize {
         self.0.skipped_objects
+    }
+    #[getter]
+    fn unread_shapes(&self) -> usize {
+        self.0.unread_shapes
+    }
+    #[getter]
+    fn spatial_shapes(&self) -> usize {
+        self.0.spatial_shapes
     }
     #[getter]
     fn equipment(&self) -> Vec<Equipment> {
         self.0.equipment.iter().map(Equipment::from).collect()
     }
-    fn query(&self, types: &str) -> PyResult<Vec<QueryResult>> {
-        let mut lines = false;
-        let mut texts = false;
-        for token in types.split_whitespace() {
-            match token {
-                "LINE" => lines = true,
-                "TEXT" => texts = true,
-                _ => {
-                    return Err(PyValueError::new_err(format!(
-                        "Unknown entity type: {token}"
-                    )))
-                }
-            }
-        }
-        Ok(self
-            .0
-            .entities
+    /// Lines and single-line text which are sheet-level figures of their own.
+    fn query(&self, py: Python<'_>, types: &str) -> PyResult<Vec<Py<PyAny>>> {
+        let selected = selection(types, &["LINE", "TEXT"])?;
+        self.0
+            .direct
             .iter()
-            .filter_map(|e| match e {
-                Entity::Line(l) if lines => Some(QueryResult::Line(Line {
-                    start: l.start,
-                    end: l.end,
-                    source: l.source,
-                })),
-                Entity::Text(t) if texts => Some(QueryResult::Text(Text {
-                    text: t.text.clone(),
-                    insert: t.insert,
-                    rotation_degrees: t.rotation_degrees,
-                    source: t.source,
-                })),
-                _ => None,
-            })
-            .collect())
+            .map(|&index| &self.0.shapes[index])
+            .filter(|s| selected[kind(&s.geometry)])
+            .map(|s| shape(py, s))
+            .collect()
+    }
+    /// Drawing primitives at every nesting level, in file order.
+    #[pyo3(signature = (types=None))]
+    fn shapes(&self, py: Python<'_>, types: Option<&str>) -> PyResult<Vec<Py<PyAny>>> {
+        let selected = match types {
+            Some(types) => selection(types, &KINDS)?,
+            None => [true; 7],
+        };
+        self.0
+            .shapes
+            .iter()
+            .filter(|s| selected[kind(&s.geometry)])
+            .map(|s| shape(py, s))
+            .collect()
     }
 }
 
@@ -159,6 +371,8 @@ impl Sheet {
 pub(crate) struct Document {
     raw: Py<RawScan>,
     saved_discipline: Option<String>,
+    scale_denominator: Option<f64>,
+    paper: Option<(Point, Point)>,
     sheets: Vec<Py<Sheet>>,
     unread_sheet_blocks: Vec<usize>,
 }
@@ -168,6 +382,8 @@ fn document(py: Python<'_>, raw: RawScan) -> PyResult<Document> {
     Ok(Document {
         raw: Py::new(py, RawScan(doc.raw))?,
         saved_discipline: doc.saved_discipline,
+        scale_denominator: doc.scale_denominator,
+        paper: doc.paper,
         sheets: doc
             .sheets
             .into_iter()
@@ -194,7 +410,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Port>()?;
     m.add_class::<Document>()?;
     m.add_class::<Sheet>()?;
+    m.add_class::<Viewport>()?;
+    m.add_class::<Shape>()?;
+    m.add_class::<PointShape>()?;
     m.add_class::<Line>()?;
+    m.add_class::<Arc>()?;
+    m.add_class::<Circle>()?;
+    m.add_class::<Polyline>()?;
+    m.add_class::<Ellipse>()?;
     m.add_class::<Text>()?;
     m.add_function(wrap_pyfunction!(read_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(read_file, m)?)?;

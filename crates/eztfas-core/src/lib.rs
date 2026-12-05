@@ -2,8 +2,12 @@
 mod document;
 mod equipment;
 mod parser;
-pub use document::{read, Document, Entity, Line, Point, RecordRef, Sheet, Text};
+mod shape;
+pub use document::{
+    read, Document, Entity, Layout, Line, Point, RecordRef, Sheet, SheetState, Text, Viewport,
+};
 pub use equipment::{Connection, Equipment, Point3, Port, PortSize};
+pub use shape::{Ellipse, Geometry, Rgb, Shape, TextData};
 
 use std::{collections::BTreeMap, fmt, ops::Range};
 

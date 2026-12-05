@@ -1,4 +1,4 @@
-use eztfas_core::{read, Entity, ParseLimits};
+use eztfas_core::{read, Entity, Geometry, ParseLimits};
 
 #[test]
 fn direct_primitives_point_back_into_the_same_scan() {
@@ -27,4 +27,29 @@ fn direct_primitives_point_back_into_the_same_scan() {
         assert_eq!((record.location.section, record.subtype), (5, 3));
     }
     assert!(doc.sheets[1].entities.is_empty());
+
+    // The same two figures through the list of shapes.
+    assert_eq!(sheet.direct, [0, 1]);
+    let [first, second] = &sheet.shapes[..] else {
+        panic!("expected two shapes");
+    };
+    assert_eq!((first.source, second.source), (line.source, label.source));
+    assert_eq!(
+        first.geometry,
+        Geometry::Line {
+            start: line.start,
+            end: line.end
+        }
+    );
+    let Geometry::Text(text) = &second.geometry else {
+        panic!("expected a text shape");
+    };
+    assert_eq!(
+        (text.text.as_str(), text.insert),
+        (label.text.as_str(), label.insert)
+    );
+    assert!(!first.hidden() && !second.hidden());
+    assert_eq!((first.depth, first.figure_type as u16), (1, 0x10));
+    assert_eq!((sheet.unread_shapes, sheet.spatial_shapes), (0, 0));
+    assert!(doc.sheets[1].shapes.is_empty());
 }
