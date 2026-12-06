@@ -1,6 +1,7 @@
 //! Sheets, drawing primitives and equipment in section 5 streams.
 use crate::equipment::{self, Builder, Equipment, Point3};
 use crate::shape::{self, Decoded, Geometry, Rgb, Shape};
+use crate::style::{self, Styles};
 use crate::{scan, Error, ParseLimits, RawScan};
 use encoding_rs::SHIFT_JIS;
 use std::collections::HashSet;
@@ -85,6 +86,8 @@ pub struct Sheet {
     /// Drawing primitives at every nesting level, in file order. Includes the
     /// primitives whose outline is stored as not drawn; see `Shape::hidden`.
     pub shapes: Vec<Shape>,
+    /// Layer names, colours, line types and line widths of the shapes.
+    pub styles: Styles,
     /// Shape records of a kind or layout which is not read.
     pub unread_shapes: usize,
     /// Vertex lists with heights, which belong to the 3D model and are not returned.
@@ -125,6 +128,8 @@ impl Document {
                 }
             }
         }
+        let table = layer_table(&raw);
+        style::share(sheets.iter_mut().map(|sheet| &mut sheet.styles), &table);
         Self {
             saved_discipline: saved_discipline(&raw),
             scale_denominator: drawing_scale(&raw),
@@ -165,6 +170,19 @@ fn setting(raw: &RawScan, subtype: u16) -> Option<&[u8]> {
         return None;
     }
     record.bytes.get(8..)
+}
+
+/// The layer table: record 0x1001 in a stream of section 2, after two counts.
+fn layer_table(raw: &RawScan) -> Styles {
+    raw.sections()[1]
+        .record_indices
+        .clone()
+        .filter_map(|outer| Some((outer, raw.outer[outer].block.as_ref()?.records.len())))
+        .flat_map(|(outer, count)| (0..count).filter_map(move |i| raw.record(outer, Some(i))))
+        .find(|record| record.group == 2 && record.subtype == 0x1001)
+        .and_then(|record| record.bytes.get(16..))
+        .map(Styles::layer_table)
+        .unwrap_or_default()
 }
 
 fn drawing_scale(raw: &RawScan) -> Option<f64> {
@@ -333,6 +351,7 @@ fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
         entities: Vec::new(),
         direct: Vec::new(),
         shapes: Vec::new(),
+        styles: Styles::default(),
         unread_shapes: 0,
         spatial_shapes: 0,
         equipment: Vec::new(),
@@ -395,7 +414,17 @@ fn read_sheet(raw: &RawScan, outer: usize, count: usize) -> Option<Sheet> {
                 depth += 1;
             }
             3 if depth > 0 => {
-                let stored = match shape_data(&r.bytes[8..]).and_then(shape::decode) {
+                let body = &r.bytes[8..];
+                let data = shape_data(body);
+                let decoded = data.and_then(shape::decode);
+                if let (Some(data), Some((head, _))) = (data, &decoded) {
+                    // Also for the shapes which are not returned: any record
+                    // can be the first to use a number.
+                    sheet
+                        .styles
+                        .define(head.attributes, definitions(body, data.len()));
+                }
+                let stored = match decoded {
                     Some((head, Decoded::Shape(geometry))) => {
                         sheet.shapes.push(Shape {
                             geometry,
@@ -489,6 +518,22 @@ pub(crate) fn shape_data(body: &[u8]) -> Option<&[u8]> {
         return None;
     }
     body.get(10..)?.get(..len as usize)
+}
+
+/// What follows the shape data: `1e <length>` and, unless the length is zero,
+/// `0f <length>` and that many bytes of definitions.
+fn definitions(body: &[u8], data_len: usize) -> &[u8] {
+    let rest = body.get(10 + data_len..).unwrap_or_default();
+    if rest.first() != Some(&0x1e) || rest.get(5) != Some(&0x0f) {
+        return &[];
+    }
+    match (u32_at(rest, 1), u32_at(rest, 6)) {
+        (Some(len), Some(again)) if len == again => rest
+            .get(10..)
+            .and_then(|found| found.get(..len as usize))
+            .unwrap_or_default(),
+        _ => &[],
+    }
 }
 
 /// The shape read last and its index, when it is a line or a single-line text.

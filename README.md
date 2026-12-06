@@ -85,10 +85,43 @@ Every shape is a `Shape` and also has these attributes.
   shape, and `figure_type` its type word. For pipe and duct parts `figure`
   equals `Equipment.id`. `owner_type` is the type word of the group which
   directly holds the shape, and `depth` its nesting level, starting at 1.
-- `layer` is a pair of layer group and layer number. `color`, `line_type` and
-  `line_width` are numbers in the drawing's own tables. This version does not
-  read those tables. `attributes` holds the three stored words unchanged.
+- `layer_name` is the name of the shape's layer. `layer_displayed` is `False`
+  when that layer was not displayed when the drawing was saved: skip such
+  shapes as well to get what the drawing shows. It is `None` for a layer which
+  the layer table of the drawing does not list.
+- `color_index` is the number of an indexed colour, as in the colour index of
+  DXF, where 7 and 0 stand for the colour which contrasts with the background.
+  `color_rgb` is the red, green and blue of a colour given that way. At most
+  one of the two is set. The colour the application keeps for reference lines
+  is reported as the grey it draws them in, `(128, 128, 128)`.
+- `line_type_kind` is `"basic"`, `"extended"` or `"custom"`. A basic or extended
+  line type has its number in `line_type_code` (see the table below), a custom
+  one its name in `line_type_name`.
+- `line_width_mm` is the line width on paper in millimetres.
+- A shape which follows its layer in colour, line type or width reports the
+  value of the layer.
+- A colour, line type or width is `None` when neither the shape nor its layer
+  names a value: the application then chooses one as it draws, which this
+  version does not reproduce. Such a shape can be drawn in the colour which
+  contrasts with the background, as a solid line of the default width.
+- `layer` (layer group and layer number), `color`, `line_type` and `line_width`
+  are the stored numbers behind them, which have a meaning only within one
+  file. `attributes` holds the three stored words unchanged.
 - `source` locates the shape record, as for entities.
+
+| `line_type_kind` | `line_type_code` | DXF line type of the same pattern |
+| --- | --- | --- |
+| `basic` | 0 | Continuous (a solid line) |
+| `basic` | 1 | DASHED |
+| `basic` | 2 | HIDDEN |
+| `basic` | 3 | CENTER2 |
+| `basic` | 4 | PHANTOM2 |
+| `extended` | 20 | DASHED2 |
+| `extended` | 72 | CENTER |
+| `extended` | 73, 74 | ZIGZAG |
+| `extended` | 97 | HIDDEN2 |
+
+Other codes have not been identified.
 
 `Polyline.fill` is the red, green and blue of a solid fill when the polygon
 carries one in the layout this version reads, as duct fills do. Draw the fill
@@ -96,8 +129,8 @@ even when the polygon is `hidden`. Other fills return `None`.
 
 `Text.height` and `Text.width` give the size of one character cell. When
 `paper_sized` is `True` they are millimetres on paper: multiply them by the
-sheet's `scale_denominator`, or by the document's when the sheet has none, to
-get drawing units. `anchor` is the stored code of the point of the text which
+document's `scale_denominator` to get drawing units, also on a sheet with a
+scale of its own. `anchor` is the stored code of the point of the text which
 sits on `insert`: 1 is left bottom, 2 centre bottom, 3 right bottom, 4 the
 centre and 5 left top. Other codes have not been identified.
 
@@ -181,6 +214,8 @@ Use `eztfas-core` from `crates/eztfas-core` as a Cargo path dependency in a
 checkout. `read` returns a document with its raw scan. `scan` indexes the
 records without decoding sheet entities. `sheet.shapes` holds the shapes of
 every nesting level, and `Shape::hidden` tells which of them the drawing shows.
+`sheet.styles` gives the layer name, colour, line type and line width of a shape,
+and whether its layer is displayed.
 
 ```rust
 use eztfas_core::{read, ParseLimits};

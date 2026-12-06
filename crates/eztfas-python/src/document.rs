@@ -1,5 +1,7 @@
 use crate::{scan_bytes, scan_file, ParseLimits, RawScan};
-use eztfas_core::{Connection, Geometry, Layout, Point, Point3, PortSize, RecordRef, Rgb};
+use eztfas_core::{
+    Color, Connection, Geometry, Layout, LineType, Point, Point3, PortSize, RecordRef, Rgb, Styles,
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use std::path::PathBuf;
 
@@ -18,6 +20,14 @@ pub(crate) struct Shape {
     line_type: u16,
     line_width: u16,
     attributes: (u32, u32, u32),
+    layer_name: Option<String>,
+    layer_displayed: Option<bool>,
+    color_index: Option<u32>,
+    color_rgb: Option<Rgb>,
+    line_type_kind: Option<&'static str>,
+    line_type_code: Option<u32>,
+    line_type_name: Option<String>,
+    line_width_mm: Option<f64>,
 }
 
 #[pyclass(module = "eztfas._core", frozen, get_all, extends = Shape)]
@@ -108,8 +118,19 @@ fn selection(types: &str, allowed: &[&str]) -> PyResult<[bool; 7]> {
     Ok(selected)
 }
 
-fn shape(py: Python<'_>, shape: &eztfas_core::Shape) -> PyResult<Py<PyAny>> {
+fn shape(py: Python<'_>, shape: &eztfas_core::Shape, styles: &Styles) -> PyResult<Py<PyAny>> {
     let [layer, color, line] = shape.attributes;
+    let (color_index, color_rgb) = match styles.color(shape) {
+        Some(&Color::Index(index)) => (Some(index), None),
+        Some(&Color::Rgb(rgb)) => (None, Some(rgb)),
+        None => (None, None),
+    };
+    let (line_type_kind, line_type_code, line_type_name) = match styles.line_type(shape) {
+        Some(&LineType::Basic(code)) => (Some("basic"), Some(code), None),
+        Some(&LineType::Extended(code)) => (Some("extended"), Some(code), None),
+        Some(LineType::Custom(name)) => (Some("custom"), None, Some(name.clone())),
+        None => (None, None, None),
+    };
     let base = PyClassInitializer::from(Shape {
         source: shape.source,
         figure: shape.figure,
@@ -123,6 +144,14 @@ fn shape(py: Python<'_>, shape: &eztfas_core::Shape) -> PyResult<Py<PyAny>> {
         line_type: shape.line_type(),
         line_width: shape.line_width(),
         attributes: (layer, color, line),
+        layer_name: styles.layer_name(shape).map(str::to_owned),
+        layer_displayed: styles.layer_displayed(shape),
+        color_index,
+        color_rgb,
+        line_type_kind,
+        line_type_code,
+        line_type_name,
+        line_width_mm: styles.line_width_mm(shape),
     });
     Ok(match &shape.geometry {
         &Geometry::Point(position) => {
@@ -348,7 +377,7 @@ impl Sheet {
             .iter()
             .map(|&index| &self.0.shapes[index])
             .filter(|s| selected[kind(&s.geometry)])
-            .map(|s| shape(py, s))
+            .map(|s| shape(py, s, &self.0.styles))
             .collect()
     }
     /// Drawing primitives at every nesting level, in file order.
@@ -362,7 +391,7 @@ impl Sheet {
             .shapes
             .iter()
             .filter(|s| selected[kind(&s.geometry)])
-            .map(|s| shape(py, s))
+            .map(|s| shape(py, s, &self.0.styles))
             .collect()
     }
 }

@@ -1,6 +1,7 @@
 """Drawing primitives at every nesting level, sheet state and layout, paper and scale."""
 
 import struct
+import zlib
 
 import pytest
 from test_document import drawing, label, line, record, sheet
@@ -13,10 +14,16 @@ def numbers(*values):
     return struct.pack(f"<{len(values)}d", *values)
 
 
-def shape(kind, payload, *, flags=0, words=(0, 0, 0)):
+def blob(data):
+    return b"\x0f" + struct.pack("<I", len(data)) + data
+
+
+def shape(kind, payload, *, flags=0, words=(0, 0, 0), definitions=b""):
     data = struct.pack("<HH3I", kind, flags, *words) + payload
-    size = struct.pack("<I", len(data))
-    return record(3, b"\x1e" + size + b"\x0f" + size + data + b"\x1e\0\0\0\0")
+    after = b"\x1e" + struct.pack("<I", len(definitions))
+    if definitions:
+        after += blob(definitions)
+    return record(3, b"\x1e" + struct.pack("<I", len(data)) + blob(data) + after)
 
 
 def group(figure, kind, *members):
@@ -350,3 +357,416 @@ def test_paper_and_drawing_scale():
         doc = eztfas.read(bytes(native_file({2: entry, 5: block})))
         assert (doc.scale_denominator, doc.paper) == (None, None)
         assert len(doc.sheets[0].shapes()) == 2
+
+
+def layer_definition(name, *, flags=0xD0, group_number=4):
+    encoded = name.encode("cp932")
+    return (
+        b"\x05"
+        + blob(bytes([0x11, flags, 0, 0]))
+        + bytes([0x14, group_number])
+        + b"\x1e"
+        + struct.pack("<I", len(encoded))
+        + blob(encoded)
+        + b"\x0a"
+    )
+
+
+def color_definition(kind, value):
+    return blob(b"\x12\x80\0\0") + blob(bytes([0, 0, 0, kind]) + bytes(value))
+
+
+def line_type_definition(code, *, extended=False, kind=1):
+    head = bytes([0 if extended else code, 0, 0x20 if extended else 0, kind])
+    return blob(b"\x13\x80\x01\0") + blob(
+        head + struct.pack("<3I", 0, code, 0) + numbers(1.0)
+    )
+
+
+def custom_line_type_definition(name, *, count=12):
+    return (
+        blob(bytes([0x13, 0, count, 0]))
+        + blob(bytes([0, 0, 0, 2]) + bytes(16 * count - 4))
+        + b"\x1e"
+        + struct.pack("<I", len(name))
+        + blob(name)
+    )
+
+
+def width_definition(millimetres, *, kind=1):
+    return blob(b"\x14\0\x01\0") + blob(
+        bytes([0, 0, 0, kind]) + bytes(4) + numbers(millimetres)
+    )
+
+
+def styled(words, *definitions, kind=0x10, coords=(0.0, 0.0, 1.0, 1.0), **options):
+    return shape(
+        kind,
+        numbers(*coords),
+        words=words,
+        definitions=b"".join(definitions),
+        **options,
+    )
+
+
+LAYER, FIRST = 0x0400_0003, 0x8000_0000
+
+
+def resolved(item):
+    return (
+        item.layer_name,
+        item.color_index,
+        item.color_rgb,
+        item.line_type_kind,
+        item.line_type_code,
+        item.line_type_name,
+        item.line_width_mm,
+    )
+
+
+def test_layer_colour_line_type_and_width_come_from_the_first_use():
+    figures = group(
+        1,
+        0x170,
+        # Every word used for the first time: layer, colour, line type, width.
+        styled(
+            (FIRST | LAYER, FIRST | 5, FIRST | 0x0007_8004),
+            layer_definition("給水"),
+            color_definition(1, [5, 0, 0, 0]),
+            line_type_definition(3),
+            width_definition(0.2),
+        ),
+        styled((LAYER, 5, 0x0007_0004)),
+        # A colour given as red, green and blue, an extended line type, and a
+        # width which follows the layer.
+        styled(
+            (LAYER, FIRST | 274, FIRST | 0x0001_8026),
+            color_definition(2, [0x80, 0x00, 0x7F, 0]),
+            line_type_definition(97, extended=True),
+            width_definition(0.0, kind=0x7F),
+        ),
+        # A shape which is not returned can be the first to use a number.
+        shape(
+            0x68,
+            struct.pack("<II", 1, 1) + numbers(0, 0, 0),
+            flags=0x4000,
+            words=(LAYER, FIRST | 3, 0x0007_0004),
+            definitions=color_definition(1, [1, 0, 0, 0]),
+        ),
+        styled((LAYER, 3, 0x0007_0004)),
+        # A line type with a pattern of its own is known by its name.
+        styled(
+            (LAYER, 5, 0x0007_800D),
+            custom_line_type_definition(b"CENTER"),
+        ),
+        # A colour and a line type which follow the layer, and numbers which
+        # nothing defines.
+        styled(
+            (LAYER, FIRST | 17, 0x0007_8006),
+            color_definition(0x7F, [0, 0, 0, 0]),
+            line_type_definition(0, kind=0x7F),
+        ),
+        styled((0x0100_0009, 40, 0x0009_0009)),
+    )
+    first, again, mixed, after_hidden, named, follows, unknown = only_sheet(
+        figures
+    ).shapes()
+    assert resolved(first) == ("給水", 5, None, "basic", 3, None, 0.2)
+    assert resolved(again) == resolved(first)
+    assert resolved(mixed) == (
+        "給水",
+        None,
+        (0x80, 0x00, 0x7F),
+        "extended",
+        97,
+        None,
+        None,
+    )
+    assert resolved(after_hidden) == ("給水", 1, None, "basic", 3, None, 0.2)
+    assert resolved(named) == ("給水", 5, None, "custom", None, "CENTER", 0.2)
+    assert resolved(follows) == ("給水", None, None, None, None, None, 0.2)
+    assert resolved(unknown) == (None,) * 7
+    # The numbers themselves are unchanged.
+    assert (first.layer, first.color, first.line_type, first.line_width) == (
+        (4, 3),
+        5,
+        4,
+        7,
+    )
+
+
+def test_a_sheet_takes_the_definitions_it_lacks_from_the_other_sheets():
+    defining = group(
+        1,
+        0x170,
+        styled(
+            (FIRST | LAYER, FIRST | 5, FIRST | 0x0007_8004),
+            layer_definition("排水"),
+            color_definition(1, [5, 0, 0, 0]),
+            line_type_definition(3),
+            width_definition(0.3),
+        ),
+        styled((LAYER, FIRST | 9, 0x0007_0004), color_definition(1, [2, 0, 0, 0])),
+    )
+    using = group(2, 0x170, styled((LAYER, 5, 0x0007_0004)), styled((LAYER, 9, 0)))
+    other = group(
+        3,
+        0x170,
+        styled((LAYER, FIRST | 9, 0x0007_0004), color_definition(1, [3, 0, 0, 0])),
+    )
+    doc = eztfas.read(
+        drawing(sheet("甲", 1, defining), sheet("乙", 2, using), sheet("丙", 3, other))
+    )
+    a, b, c = (s.shapes() for s in doc.sheets)
+    assert resolved(b[0]) == resolved(a[0]) == ("排水", 5, None, "basic", 3, None, 0.3)
+    # Two sheets give colour 9 different meanings: neither is taken over.
+    assert (a[1].color_index, b[1].color_index, c[0].color_index) == (2, None, 3)
+    assert b[1].layer_name == "排水" and resolved(b[1])[3:] == (None,) * 4
+
+
+def test_definitions_of_another_form_leave_the_numbers_unresolved():
+    cut_short = color_definition(1, [5, 0, 0, 0])[:-1]
+    figures = group(
+        1,
+        0x170,
+        styled((FIRST | LAYER, FIRST | 5, 0), b"\x05" + blob(b"\x99\0\0\0")),
+        styled((LAYER, FIRST | 6, 0), cut_short),
+        styled((LAYER, FIRST | 7, 0), blob(b"\x12\x80\0\0") + blob(bytes(3))),
+        styled(
+            (LAYER, FIRST | 8, FIRST | 0x0003_0000),
+            color_definition(1, [4, 0, 0, 0]),
+            width_definition(-1.0),
+        ),
+    )
+    shapes = only_sheet(figures).shapes()
+    assert [resolved(s) for s in shapes[:3]] == [(None,) * 7] * 3
+    assert resolved(shapes[3]) == (None, 4, None, None, None, None, None)
+
+
+def table_layer(word, state, *definitions, attributes=(1, 1, 1)):
+    """One entry of the layer table. ``definitions`` follow the word they define:
+    layer, colour, line type, line width."""
+    following = {0x11: b"", 0x12: b"", 0x13: b"", 0x14: b""}
+    for definition in definitions:
+        # A layer definition is a group; the others open with their class.
+        following[definition[6] if definition[0] == 5 else definition[5]] = definition
+    color, line_type, line_width = attributes
+    return (
+        b"\x05"
+        + blob(struct.pack("<I", word))
+        + following[0x11]
+        + b"\x05"
+        + bytes([0x14, state])
+        + blob(struct.pack("<I", color))
+        + following[0x12]
+        + blob(struct.pack("<H", line_type))
+        + following[0x13]
+        + blob(struct.pack("<H", line_width))
+        + following[0x14]
+        + b"\x1e\0\0\0\0"
+        + blob(b"")
+        + b"\x0a"
+        + b"\x05\x1e\x01\0\0\0\x0a"
+        + b"\x1e\0\0\0\0"
+        + b"\x0a"
+    )
+
+
+def layer_table(*groups, tail=b"", keep=None):
+    """The settings stream with the layer table: groups of (number, entries).
+    ``keep`` cuts the table after that many bytes."""
+    body = struct.pack("<II", 1, 0) + b"\x05\x1e\0\0\0\0\x05\x1e\0\0\0\0\x0a"
+    for number, entries in groups:
+        body += (
+            b"\x05\x19"
+            + struct.pack("<H", number)
+            + b"\x1e"
+            + struct.pack("<I", len(entries))
+            + b"".join(entries)
+            + b"\x05\x1e\0\0\0\0\x0a"
+            + b"\x0a"
+        )
+    body = (body + tail + b"\x0a")[:keep]
+    records = struct.pack("<IHH", 8, 0x17, 2)
+    records += struct.pack("<IHH", 8 + len(body), 0x1001, 2) + body
+    return outer(2, 0x2001, zlib.compress(records))
+
+
+def with_layers(table, *figures):
+    block = sheet_block("検証", 2, bytes(160), *figures)
+    return eztfas.read(bytes(native_file({2: table, 5: block}))).sheets[0].shapes()
+
+
+SHOWN, OFF = 0x0400_0003, 0x0400_0005
+
+
+def test_layer_table_gives_the_state_of_each_layer():
+    table = layer_table(
+        (
+            4,
+            [
+                table_layer(FIRST | SHOWN, 3, layer_definition("給水")),
+                table_layer(FIRST | OFF, 0, layer_definition("補助")),
+                table_layer(0x0400_0006, 1),
+            ],
+        ),
+        (5, [table_layer(FIRST | 0x0500_0001, 2, layer_definition("電気"))]),
+    )
+    figures = group(
+        1,
+        0x170,
+        styled((SHOWN, 0, 0)),
+        styled((OFF, 0, 0)),
+        styled((0x0400_0006, 0, 0)),
+        styled((0x0500_0001, 0, 0)),
+        styled((0x0400_0009, 0, 0)),
+    )
+    shown, off, locked, other_group, unlisted = with_layers(table, figures)
+    assert [s.layer_displayed for s in (shown, off, locked, other_group)] == [
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert unlisted.layer_displayed is None
+    # The table also names the layers no shape record defines.
+    assert (shown.layer_name, off.layer_name, other_group.layer_name) == (
+        "給水",
+        "補助",
+        "電気",
+    )
+    # Without a table nothing is known about the layers.
+    assert [s.layer_displayed for s in only_sheet(figures).shapes()] == [None] * 5
+
+
+def test_layer_table_defines_numbers_the_sheets_only_use():
+    table = layer_table(
+        (
+            4,
+            [
+                table_layer(
+                    FIRST | SHOWN,
+                    3,
+                    layer_definition("排水"),
+                    color_definition(1, [3, 0, 0, 0]),
+                    line_type_definition(1),
+                    width_definition(0.5),
+                    attributes=(FIRST | 9, 0x8004, 0x8007),
+                ),
+                table_layer(
+                    FIRST | OFF,
+                    3,
+                    layer_definition("通気"),
+                    custom_line_type_definition(b"CENTER"),
+                    attributes=(9, 0x800D, 7),
+                ),
+            ],
+        )
+    )
+    figures = group(
+        1, 0x170, styled((SHOWN, 9, 0x0007_0004)), styled((OFF, 9, 0x0007_000D))
+    )
+    first, second = with_layers(table, figures)
+    assert resolved(first) == ("排水", 3, None, "basic", 1, None, 0.5)
+    assert resolved(second) == ("通気", 3, None, "custom", None, "CENTER", 0.5)
+    assert (first.layer_displayed, second.layer_displayed) == (True, True)
+
+
+def test_layer_table_of_another_form_keeps_what_was_read_before():
+    good = table_layer(FIRST | SHOWN, 0, layer_definition("給水"))
+    figures = group(1, 0x170, styled((SHOWN, 0, 0)), styled((OFF, 0, 0)))
+    for broken in (
+        # An entry cut short, an unknown tag, and groups nested without end.
+        table_layer(FIRST | OFF, 0, layer_definition("補助"))[:-9],
+        b"\x05" + blob(struct.pack("<I", OFF)) + b"\x05\x77",
+        b"\x05" + blob(struct.pack("<I", OFF)) + b"\x05\x14\0" + b"\x05" * 64,
+    ):
+        first, second = with_layers(layer_table((4, [good, broken])), figures)
+        assert (first.layer_displayed, second.layer_displayed) == (False, None)
+    # A table cut inside its first entry, and one too short to hold anything.
+    for table in (layer_table((4, [good]), keep=40), layer_table(keep=4)):
+        first, second = with_layers(table, figures)
+        assert (first.layer_displayed, second.layer_displayed) == (None, None)
+
+
+def by_layer(tag, size):
+    """A definition which names no value: the shape takes the value of its layer."""
+    return blob(tag) + blob(bytes([2, 0, 0, 0x7F]) + bytes(size - 4))
+
+
+COLOR_BY_LAYER = by_layer(b"\x12\x80\0\0", 8)
+LINE_TYPE_BY_LAYER = by_layer(b"\x13\x80\x01\0", 24)
+WIDTH_BY_LAYER = by_layer(b"\x14\0\x01\0", 16)
+# Colour 17, line type 6 and width 2, each used for the first time.
+FOLLOWS = (FIRST | 17, FIRST | (2 << 16) | 0x8006)
+
+
+def test_a_shape_which_follows_its_layer_takes_the_values_of_the_layer():
+    table = layer_table(
+        (
+            4,
+            [
+                table_layer(
+                    FIRST | SHOWN,
+                    3,
+                    layer_definition("給水"),
+                    color_definition(2, [10, 20, 30, 0]),
+                    line_type_definition(97, extended=True),
+                    width_definition(0.35),
+                    attributes=(FIRST | 40, 0x8000 | 41, 0x8000 | 42),
+                ),
+                # A layer which names no values either.
+                table_layer(
+                    FIRST | OFF,
+                    3,
+                    layer_definition("補助"),
+                    COLOR_BY_LAYER,
+                    LINE_TYPE_BY_LAYER,
+                    WIDTH_BY_LAYER,
+                    attributes=(FIRST | 50, 0x8000 | 51, 0x8000 | 52),
+                ),
+            ],
+        )
+    )
+    figures = group(
+        1,
+        0x170,
+        styled((SHOWN, *FOLLOWS), COLOR_BY_LAYER, LINE_TYPE_BY_LAYER, WIDTH_BY_LAYER),
+        styled((OFF, 17, (2 << 16) | 6)),
+        styled((0x0400_0009, 17, (2 << 16) | 6)),
+        # The colour of the layer where the shape has a line type of its own.
+        styled((SHOWN, 17, 0x8007), line_type_definition(3)),
+    )
+    on_layer, on_empty_layer, unlisted, mixed = with_layers(table, figures)
+    assert resolved(on_layer) == (
+        "給水",
+        None,
+        (10, 20, 30),
+        "extended",
+        97,
+        None,
+        0.35,
+    )
+    assert resolved(on_empty_layer) == ("補助", None, None, None, None, None, None)
+    assert resolved(unlisted) == (None,) * 7
+    assert resolved(mixed) == ("給水", None, (10, 20, 30), "basic", 3, None, None)
+    # Without a layer table the values of the layer are not known.
+    assert resolved(only_sheet(figures).shapes()[0]) == (None,) * 7
+
+
+def test_the_colour_kept_for_reference_lines_is_the_grey_it_is_drawn_in():
+    reference = blob(b"\x12\x80\0\0") + blob(
+        bytes([0x14, 0, 0x10, 0x7F, 0x10, 0, 0, 0])
+    )
+    another = blob(b"\x12\x80\0\0") + blob(bytes([0x14, 0, 0x10, 0x7F, 0x11, 0, 0, 0]))
+    figures = group(
+        1,
+        0x170,
+        styled((LAYER, FIRST | 23, 0), reference),
+        styled((LAYER, 23, 0)),
+        styled((LAYER, FIRST | 24, 0), another),
+    )
+    first, again, other = only_sheet(figures).shapes()
+    assert (first.color_index, first.color_rgb) == (None, (128, 128, 128))
+    assert again.color_rgb == (128, 128, 128)
+    assert (other.color_index, other.color_rgb) == (None, None)

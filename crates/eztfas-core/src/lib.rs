@@ -3,11 +3,13 @@ mod document;
 mod equipment;
 mod parser;
 mod shape;
+mod style;
 pub use document::{
     read, Document, Entity, Layout, Line, Point, RecordRef, Sheet, SheetState, Text, Viewport,
 };
 pub use equipment::{Connection, Equipment, Point3, Port, PortSize};
 pub use shape::{Ellipse, Geometry, Rgb, Shape, TextData};
+pub use style::{Color, LineType, Styles};
 
 use std::{collections::BTreeMap, fmt, ops::Range};
 
